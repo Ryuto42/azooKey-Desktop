@@ -15,6 +15,7 @@ struct ConfigWindow: View {
     @ConfigState private var openAiModelName = Config.OpenAiModelName()
     @ConfigState private var openAiApiEndpoint = Config.OpenAiApiEndpoint()
     @ConfigState private var learning = Config.Learning()
+    @ConfigState private var appConversionPreference = Config.AppConversionPreference()
     @ConfigState private var inferenceLimit = Config.ZenzaiInferenceLimit()
     @ConfigState private var debugWindow = Config.DebugWindow()
     @ConfigState private var debugPredictiveTyping = Config.DebugPredictiveTyping()
@@ -264,6 +265,7 @@ struct ConfigWindow: View {
         }
 
         appDelegate.kanaKanjiConverter.resetMemory()
+        TypoPatternStore.reset(directoryURL: AppGroup.memoryDirectoryURL())
         learningResetMessage = .success
 
         // 10秒後にメッセージを消す
@@ -604,9 +606,65 @@ struct ConfigWindow: View {
             } header: {
                 Label("キーボード配列", systemImage: "keyboard.badge.ellipsis")
             }
+
+            Section {
+                ForEach(self.configuredApps, id: \.bundleID) { app in
+                    HStack {
+                        Picker(app.name, selection: self.appPreferenceBinding(bundleID: app.bundleID)) {
+                            Text("英字優先").tag(Config.AppConversionPreference.Preference.latin)
+                            Text("日本語優先").tag(Config.AppConversionPreference.Preference.japanese)
+                        }
+                        Button {
+                            $appConversionPreference.wrappedValue[app.bundleID] = nil
+                        } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("\(app.name)を削除")
+                    }
+                }
+                Menu("実行中のアプリを追加") {
+                    ForEach(self.addableApps, id: \.bundleID) { app in
+                        Button(app.name) {
+                            $appConversionPreference.wrappedValue[app.bundleID] = .latin
+                        }
+                    }
+                }
+            } header: {
+                Label("アプリごとの変換", systemImage: "macwindow")
+            } footer: {
+                Text("次にそのアプリで入力を始めたときから反映します")
+            }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+    }
+
+    private var configuredApps: [(bundleID: String, name: String)] {
+        $appConversionPreference.wrappedValue.keys.compactMap { bundleID in
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID).map {
+                (bundleID, FileManager.default.displayName(atPath: $0.path))
+            }
+        }
+        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private var addableApps: [(bundleID: String, name: String)] {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular, let bundleID = app.bundleIdentifier, let name = app.localizedName,
+                  $appConversionPreference.wrappedValue[bundleID] == nil else {
+                return nil
+            }
+            return (bundleID, name)
+        }
+        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func appPreferenceBinding(bundleID: String) -> Binding<Config.AppConversionPreference.Preference> {
+        Binding(
+            get: { $appConversionPreference.wrappedValue[bundleID] ?? .latin },
+            set: { $appConversionPreference.wrappedValue[bundleID] = $0 }
+        )
     }
 
     // MARK: - 詳細設定タブ
