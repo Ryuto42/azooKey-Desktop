@@ -224,6 +224,10 @@ class BaseCandidateViewController: NSViewController {
         self.candidates.count
     }
 
+    var candidateFont: NSFont {
+        .systemFont(ofSize: 18)
+    }
+
     func getWindowWidth(maxContentWidth: CGFloat) -> CGFloat {
         maxContentWidth
     }
@@ -247,7 +251,7 @@ class BaseCandidateViewController: NSViewController {
         let rowHeight = self.tableView.rowHeight
         let tableViewHeight = CGFloat(self.numberOfVisibleRows) * rowHeight
 
-        let maxWidth = self.getMaxTextWidth(candidates: self.candidates.lazy.map { $0.candidate.text })
+        let maxWidth = self.getMaxTextWidth(candidates: self.candidates.lazy.map { $0.candidate.text }, font: self.candidateFont)
         let windowWidth = self.getWindowWidth(maxContentWidth: maxWidth)
         let newWindowFrame = WindowPositioning.frameNearCursor(
             currentFrame: .init(window.frame),

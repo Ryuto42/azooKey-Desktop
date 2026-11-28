@@ -124,9 +124,18 @@ class CandidatesViewController: BaseCandidateViewController {
 }
 
 class PredictionCandidatesViewController: BaseCandidateViewController {
-    private let prefixTabStop: CGFloat = 24
+    private let prefixTabStop: CGFloat = 20
     private let prefixSymbolName = "arrow.forward.to.line.compact"
-    private let prefixFontSize: CGFloat = 12
+    private let prefixFontSize: CGFloat = 10
+
+    override var candidateFont: NSFont {
+        .systemFont(ofSize: 14)
+    }
+
+    override func loadView() {
+        super.loadView()
+        self.tableView.rowHeight = 24
+    }
 
     override var numberOfVisibleRows: Int {
         min(3, self.tableView.numberOfRows)
@@ -151,7 +160,7 @@ class PredictionCandidatesViewController: BaseCandidateViewController {
         let candidateAttributed = NSAttributedString(
             string: candidateText,
             attributes: [
-                .font: NSFont.systemFont(ofSize: 18),
+                .font: self.candidateFont,
                 .foregroundColor: candidateColor
             ]
         )
