@@ -27,6 +27,9 @@ public final class SegmentsManager {
 
         var useZenzai: Bool = true
         var resourcesDirectoryURL: URL?
+        var dictionaryEntries: [Config.UserDictionaryEntry]?
+        var learningType: LearningType?
+        var typoCorrection: Bool?
     }
 
     public weak var delegate: (any SegmentManagerDelegate)?
@@ -66,6 +69,11 @@ public final class SegmentsManager {
 
     private var selectionIndex: Int?
     private var didExperienceSegmentEdition = false
+    /// クライアントには確定せず、marked textのまま持つ
+    private var previousClauses: [Clause] = []
+    private(set) var dictionaryPredictions: [Candidate] = []
+    private var dictionaryEntries: [Config.UserDictionaryEntry] = []
+    private var nextClauses: [Clause] = []
     private var lastOperation: Operation = .other
     private var shouldShowCandidateWindow = false
 
@@ -93,6 +101,14 @@ public final class SegmentsManager {
     private var pendingCommit: CommittedText?
     /// 直前に完了した入力の確定内容。取り消しの対象になる
     public private(set) var lastCommit: CommittedText?
+    /// 再変換で実際に打った読みを使うための、最近の確定内容
+    private var recentCommits: [CommittedText] = []
+    private static let maxRecentCommits = 32
+    private static let maxForgetRounds = 3
+    private lazy var typoPatterns = TypoPatternStore(directoryURL: self.azooKeyMemoryDir)
+    /// 消して打ち直している途中のキー
+    private var typoRetyping: (deleted: [Character], retyped: [Character], before: Character?)?
+    private var latinPreference: ConvertRequestOptions.LatinPreference = .standard
 
     public struct PredictionCandidate: Sendable, Equatable {
         public var displayText: String
@@ -142,6 +158,27 @@ public final class SegmentsManager {
         }
 
         return .init(baseNgramLanguageModel: base, personalNgramLanguageModel: personal, alpha: alpha)
+    }
+
+    private struct Clause {
+        var composingText: ComposingText
+        var rawCandidates: ConversionResult?
+        var candidate: Candidate
+        var selectionIndex: Int
+        var didExperienceSegmentEdition: Bool
+        var isShowingAdditionalCandidates: Bool
+        var additionalCandidates: [CandidatePresentation]
+        var showingAdditionalCandidateCount: Int
+        var isFixingAdditionalCandidateTop: Bool
+        var dictionaryPredictions: [Candidate]
+
+        var remainder: ComposingText {
+            composingText.remainder(after: candidate)
+        }
+
+        var reading: String {
+            String(composingText.convertTarget.dropLast(remainder.convertTarget.count))
+        }
     }
 
     private enum Operation: Sendable {
@@ -233,7 +270,7 @@ public final class SegmentsManager {
             keyboardLanguage: .ja_JP,
             englishCandidateInRoman2KanaInput: false,
             fullWidthRomanCandidate: true,
-            learningType: Config.Learning().value.learningType,
+            learningType: self.context.learningType ?? Config.Learning().value.learningType,
             memoryDirectoryURL: self.azooKeyMemoryDir,
             sharedContainerURL: CompiledUserDictionaryStore.directoryURL(memoryDirectoryURL: self.azooKeyMemoryDir),
             textReplacer: Self.textReplacer,
@@ -246,6 +283,7 @@ public final class SegmentsManager {
             ),
             experimentalZenzaiPredictiveInput: true,
             typoCorrectionMode: .automatic,
+            latinPreference: self.latinPreference,
             metadata: self.metadata
         )
     }
@@ -306,12 +344,14 @@ public final class SegmentsManager {
         self.lastInputStyle = .direct
         self.pendingCommit = nil
         self.lastCommit = nil
+        self.previousClauses = []
+        self.nextClauses = []
     }
 
     @MainActor
     /// この入力を打ち切る
     public func stopComposition() {
-        self.pendingClosingBracket = nil
+        self.finishRetyping()
         self.composingText.stopComposition()
         self.withConverter { $0.stopComposition() }
         self.rawCandidates = nil
@@ -324,6 +364,8 @@ public final class SegmentsManager {
         self.backspaceTypoCorrectionLock = nil
         self.lastInputStyle = .direct
         self.pendingCommit = nil
+        self.previousClauses = []
+        self.nextClauses = []
     }
 
     @MainActor
@@ -341,6 +383,8 @@ public final class SegmentsManager {
         self.lastInputStyle = .direct
         self.pendingCommit = nil
         self.lastCommit = nil
+        self.previousClauses = []
+        self.nextClauses = []
     }
 
     /// 変換キーを押したタイミングで入力の区切りを示す
@@ -363,6 +407,7 @@ public final class SegmentsManager {
         self.beginCompositionIfNeeded()
         self.lastInputStyle = inputStyle
         self.composingText.insertAtCursorPosition(string, inputStyle: inputStyle)
+        self.trackRetyping(inserted: string.map { .init(piece: .character($0), inputStyle: inputStyle) })
         self.lastOperation = .insert
         // ライブ変換がオフの場合は変換候補ウィンドウを出したい
         self.shouldShowCandidateWindow = !self.liveConversionEnabled
@@ -373,11 +418,34 @@ public final class SegmentsManager {
     public func insertAtCursorPosition(pieces: [InputPiece], inputStyle: InputStyle) {
         self.beginCompositionIfNeeded()
         self.lastInputStyle = inputStyle
+        let pieces = self.keepingPunctuationAfterDigits(pieces)
         self.composingText.insertAtCursorPosition(pieces.map { .init(piece: $0, inputStyle: inputStyle) })
+        self.trackRetyping(inserted: pieces.map { .init(piece: $0, inputStyle: inputStyle) })
         self.lastOperation = .insert
         // ライブ変換がオフの場合は変換候補ウィンドウを出したい
         self.shouldShowCandidateWindow = !self.liveConversionEnabled
         self.updateRawCandidate()
+    }
+
+    /// 数字の直後の`,`と`.`は、句読点にせずそのまま入れる（`3.14`、`1,000`）
+    private func keepingPunctuationAfterDigits(_ pieces: [InputPiece]) -> [InputPiece] {
+        let target = self.composingText.convertTarget
+        var previous = target.prefix(self.composingText.convertTargetCursorPosition).last
+        return pieces.map { piece in
+            defer {
+                previous = switch piece {
+                case .character(let c): c
+                case .key(intention: let intention, input: let input, modifiers: _): intention ?? input
+                case .compositionSeparator: previous
+                }
+            }
+            guard case .key(intention: _, input: let input, modifiers: let modifiers) = piece,
+                  input == "," || input == ".",
+                  previous.map({ $0.isASCII && $0.isNumber }) ?? false else {
+                return piece
+            }
+            return .key(intention: input, input: input, modifiers: modifiers)
+        }
     }
 
     @MainActor
@@ -411,16 +479,184 @@ public final class SegmentsManager {
         self.updateRawCandidate()
     }
 
+    public var hasClauseNavigation: Bool {
+        !self.previousClauses.isEmpty || !self.nextClauses.isEmpty
+    }
+
+    public var focusedClauseOffset: Int {
+        self.previousClauses.reduce(0) { $0 + $1.candidate.text.utf16.count }
+    }
+
+    private var currentClause: Clause? {
+        guard let selectionIndex, let candidate = self.selectedCandidate else {
+            return nil
+        }
+        return Clause(
+            composingText: self.composingTextForConversion,
+            rawCandidates: self.rawCandidates,
+            candidate: candidate,
+            selectionIndex: selectionIndex,
+            didExperienceSegmentEdition: self.didExperienceSegmentEdition,
+            isShowingAdditionalCandidates: self.isShowingAdditionalCandidates,
+            additionalCandidates: self.additionalCandidates,
+            showingAdditionalCandidateCount: self.showingAdditionalCandidateCount,
+            isFixingAdditionalCandidateTop: self.isFixingAdditionalCandidateTop,
+            dictionaryPredictions: self.dictionaryPredictions
+        )
+    }
+
+    @MainActor
+    public func moveClauseFocus(_ count: Int) {
+        guard let clause = self.currentClause else {
+            return
+        }
+        let remainder = clause.remainder
+        if count > 0 {
+            guard !remainder.isEmpty else {
+                return
+            }
+            self.previousClauses.append(clause)
+            if self.nextClauses.first?.composingText.convertTarget == remainder.convertTarget {
+                self.restore(self.nextClauses.removeFirst())
+            } else {
+                self.nextClauses = []
+                self.composingText = remainder
+                self.didExperienceSegmentEdition = false
+                self.selectionIndex = nil
+                // 変換器の差分変換は前の入力の続きしか扱えないため、状態を捨てて変換し直す
+                self.withConverter { $0.stopComposition() }
+                self.updateRawCandidate(requestRichCandidates: true)
+            }
+        } else {
+            guard let previous = self.previousClauses.popLast() else {
+                return
+            }
+            if self.nextClauses.first?.composingText.convertTarget != remainder.convertTarget {
+                self.nextClauses = []
+            }
+            self.nextClauses.insert(clause, at: 0)
+            self.restore(previous)
+        }
+        self.shouldShowCandidateWindow = true
+    }
+
+    @MainActor
+    private func restore(_ clause: Clause) {
+        self.composingText = clause.composingText
+        self.rawCandidates = clause.rawCandidates
+        self.selectionIndex = clause.selectionIndex
+        self.didExperienceSegmentEdition = clause.didExperienceSegmentEdition
+        self.isShowingAdditionalCandidates = clause.isShowingAdditionalCandidates
+        self.additionalCandidates = clause.additionalCandidates
+        self.showingAdditionalCandidateCount = clause.showingAdditionalCandidateCount
+        self.isFixingAdditionalCandidateTop = clause.isFixingAdditionalCandidateTop
+        self.dictionaryPredictions = clause.dictionaryPredictions
+        self.withConverter { $0.stopComposition() }
+    }
+
+    @MainActor
+    public func cancelClauseNavigation() {
+        guard self.hasClauseNavigation else {
+            return
+        }
+        self.restoreWholeReading()
+        self.updateRawCandidate()
+    }
+
+    @MainActor
+    private func restoreWholeReading() {
+        if let first = self.previousClauses.first {
+            self.composingText = first.composingText
+            _ = self.composingText.moveCursorFromCursorPosition(count: self.composingText.convertTarget.count - self.composingText.convertTargetCursorPosition)
+            self.didExperienceSegmentEdition = false
+            self.selectionIndex = nil
+            self.resetAdditionalCandidates()
+            self.withConverter { $0.stopComposition() }
+        }
+        self.previousClauses = []
+        self.nextClauses = []
+    }
+
+    @MainActor
+    public func commitClausesBeforeFocus() -> String? {
+        let clauses = self.previousClauses
+        self.previousClauses = []
+        self.nextClauses = []
+        guard !clauses.isEmpty else {
+            return nil
+        }
+        clauses.forEach(self.learnAndRecord)
+        return clauses.map(\.candidate.text).joined()
+    }
+
+    @MainActor
+    private func learnAndRecord(_ clause: Clause) {
+        self.withConverter { $0.updateLearningData(clause.candidate) }
+        self.recordCommit(reading: clause.reading, text: clause.candidate.text, learnedCandidate: clause.candidate)
+    }
+
+    @MainActor
+    private func commitAllClauses(text: String) {
+        var clauses = self.previousClauses
+        if let focused = self.currentClause {
+            clauses.append(focused)
+            if self.nextClauses.first?.composingText.convertTarget == focused.remainder.convertTarget {
+                clauses += self.nextClauses
+            }
+        }
+        clauses.forEach(self.learnAndRecord)
+        let tailReading = clauses.last?.remainder.convertTarget ?? self.composingText.convertTarget
+        let tailText = String(text.dropFirst(clauses.reduce(0) { $0 + $1.candidate.text.count }))
+        self.recordCommit(reading: tailReading, text: tailText, learnedCandidate: nil)
+    }
+
     private func beginCompositionIfNeeded() {
         if self.composingText.isEmpty {
             self.pendingCommit = nil
             self.lastCommit = nil
+            self.dictionaryEntries = self.context.dictionaryEntries
+                ?? Config.UserDictionary().value.items + Config.SystemUserDictionary().value.items
+        }
+    }
+
+    private func updateDictionaryPredictions() {
+        guard self.lastInputStyle != .direct, !self.composingText.isEmpty, self.composingText.isAtEndIndex,
+              self.previousClauses.isEmpty, !self.didExperienceSegmentEdition else {
+            self.dictionaryPredictions = []
+            return
+        }
+        let reading = self.composingText.convertTarget.toHiragana()
+        let typed = String(self.composingText.input.compactMap { element -> Character? in
+            switch element.piece {
+            case .character(let c): c
+            case .key(intention: _, input: let c, modifiers: _): c
+            case .compositionSeparator: nil
+            }
+        }).lowercased()
+        var seen: Set<String> = [self.composingText.convertTarget]
+        self.dictionaryPredictions = self.dictionaryEntries.compactMap { entry in
+            let isAsciiReading = entry.reading.allSatisfy(\.isASCII)
+            let matches = isAsciiReading
+                ? entry.reading.lowercased().hasPrefix(typed)
+                : entry.reading.toHiragana().hasPrefix(reading)
+            guard !entry.reading.isEmpty, matches, seen.insert(entry.word).inserted else {
+                return nil
+            }
+            return Candidate(
+                text: entry.word,
+                value: 0,
+                composingCount: .inputCount(self.composingText.input.count),
+                lastMid: MIDData.一般.mid,
+                data: [DicdataElement(word: entry.word, ruby: entry.reading.toKatakana(), cid: CIDData.固有名詞.cid, mid: MIDData.一般.mid, value: 0)],
+                isLearningTarget: false
+            )
         }
     }
 
     /// - parameter keepsLiveConversion: ライブ変換を表示している状態からの削除なら`true`。削除の起点で表示していた変換を手前の部分に残す。
     @MainActor
     public func deleteBackwardFromCursorPosition(count: Int = 1, keepsLiveConversion: Bool = false) {
+        self.restoreWholeReading()
         if self.lastOperation != .delete {
             self.backspaceConversionView = keepsLiveConversion ? self.currentBackspaceConversionView() : nil
         }
@@ -432,11 +668,9 @@ public final class SegmentsManager {
             self.didExperienceSegmentEdition = false
             previousComposingText = self.composingText.prefixToCursorPosition()
         }
+        let inputBeforeDeletion = self.composingText.input
         self.composingText.deleteBackwardFromCursorPosition(count: count)
-        if self.composingText.isEmpty {
-            // 括弧の中を消し切ったら、待っていた閉じ括弧も入れない
-            self.pendingClosingBracket = nil
-        }
+        self.trackRetyping(deletedFrom: inputBeforeDeletion)
         self.lastOperation = .delete
         // ライブ変換がオフの場合は変換候補ウィンドウを出したい
         self.shouldShowCandidateWindow = !self.liveConversionEnabled
@@ -491,9 +725,28 @@ public final class SegmentsManager {
 
     @MainActor
     public func forgetMemory() {
-        if let selectedCandidate {
-            self.withConverter { $0.forgetMemory(selectedCandidate) }
-            self.appendDebugMessage("\(#function): forget \(selectedCandidate.data.map {$0.word})")
+        guard let selectedCandidate else {
+            return
+        }
+        // つなげた形を忘れても、別に学習した部分から同じ表記が組み上がることがあるので、それも忘れる
+        var target: Candidate? = selectedCandidate
+        for _ in 0 ..< Self.maxForgetRounds {
+            guard let current = target else {
+                break
+            }
+            self.withConverter {
+                $0.forgetMemory(current)
+                // 変換途中の結果に忘れた語が残らないようにする
+                $0.stopComposition()
+            }
+            self.appendDebugMessage("\(#function): forget \(current.data.map {$0.word})")
+            self.update(requestRichCandidates: true)
+            target = self.candidates?.first { candidate in
+                candidate.text == selectedCandidate.text && candidate.data.contains { $0.metadata.contains(.isLearned) }
+            }
+        }
+        if let selectionIndex, let candidates, !candidates.isEmpty {
+            self.selectionIndex = min(selectionIndex, candidates.count - 1)
         }
     }
 
@@ -509,7 +762,32 @@ public final class SegmentsManager {
     }
 
     private var rawCandidatesList: [Candidate]? {
-        self.unorderedRawCandidatesList.map(self.kanaCandidatesLast)
+        if let pairs = self.emptyBracketPairCandidates {
+            return pairs
+        }
+        return self.unorderedRawCandidatesList.map(self.kanaCandidatesLast).map { candidates in
+            self.dictionaryPredictions + candidates.filter { candidate in
+                !self.dictionaryPredictions.contains { $0.text == candidate.text }
+            }
+        }
+    }
+
+    /// 空の括弧の組だけを打った入力（`（）`）は、左右のそろった括弧の組だけを候補にする
+    private var emptyBracketPairCandidates: [Candidate]? {
+        let target = self.composingText.convertTarget
+        guard target.count == 2, BracketPair.closingOfEmptyPair(atEndOf: target) != nil else {
+            return nil
+        }
+        return ([target] + BracketPair.emptyPairs.filter { $0 != target }).map { text in
+            Candidate(
+                text: text,
+                value: 0,
+                composingCount: .inputCount(self.composingText.input.count),
+                lastMid: MIDData.一般.mid,
+                data: [DicdataElement(word: text, ruby: target.toKatakana(), cid: CIDData.記号.cid, mid: MIDData.一般.mid, value: 0)],
+                isLearningTarget: false
+            )
+        }
     }
 
     /// 入力全体をカタカナ・ひらがなにした候補を、この順で末尾に置く。Spaceでは出ず、↑で末尾に回るとひらがな、カタカナの順に出る
@@ -636,6 +914,7 @@ public final class SegmentsManager {
             self.backspaceTypoCorrectionLock = nil
         }
         self.resetAdditionalCandidates()
+        self.updateDictionaryPredictions()
         // 不要
         if composingText.isEmpty {
             self.rawCandidates = nil
@@ -674,7 +953,10 @@ public final class SegmentsManager {
 
         self.withConverter { $0.importDynamicUserDictionary([], shortcuts: dynamicShortcuts) }
 
-        let leftSideContext = forcedLeftSideContext ?? self.getCleanLeftSideContext(maxCount: ContextLength.conversion)
+        var leftSideContext = forcedLeftSideContext ?? self.getCleanLeftSideContext(maxCount: ContextLength.conversion)
+        if forcedLeftSideContext == nil, !self.previousClauses.isEmpty {
+            leftSideContext = (leftSideContext ?? "") + self.previousClauses.map(\.candidate.text).joined()
+        }
         let rightSideContext = forcedRightSideContext ?? self.getCleanRightSideContext(maxCount: ContextLength.conversion)
         let addsSeparator = self.endsWithPendingN
         if self.convertedWithAddedSeparator && !addsSeparator {
@@ -877,8 +1159,8 @@ public final class SegmentsManager {
     }
 
     /// 選んだ文節より後ろの読みを、文全体の変換と同じ表記で返す。読みが文全体の変換の後半と一致しなければ`nil`
-    private func convertedRemainder(reading: String) -> String? {
-        guard self.liveConversionEnabled, !reading.isEmpty, let whole = self.rawCandidates?.mainResults.first else {
+    private func convertedRemainder(reading: String, rawCandidates: ConversionResult?) -> String? {
+        guard self.liveConversionEnabled, !reading.isEmpty, let whole = rawCandidates?.mainResults.first else {
             return nil
         }
         let target = reading.toKatakana()
@@ -891,10 +1173,21 @@ public final class SegmentsManager {
         return nil
     }
 
+    private func textAfterFocusedClause(remainder: ComposingText) -> String {
+        let reading = remainder.convertTarget
+        if self.nextClauses.first?.composingText.convertTarget == reading, let last = self.nextClauses.last {
+            let tail = last.remainder.convertTarget
+            return self.nextClauses.map(\.candidate.text).joined()
+                + (self.convertedRemainder(reading: tail, rawCandidates: last.rawCandidates) ?? tail)
+        }
+        return self.convertedRemainder(reading: reading, rawCandidates: self.rawCandidates) ?? reading
+    }
+
     /// Space・↓で候補の選択を始めたときに呼ぶ。先頭の候補を選んだ表示が直前の表示と同じなら、
     /// 先頭と同じ範囲（文節）で表示の変わる次の候補を選ぶ。そのような候補がなければ先頭のままにする。
     @MainActor
     public func enterCandidateSelection(liveText: String) {
+        self.finishRetyping()
         guard let candidates, candidates.count > 1,
               self.getCurrentMarkedText(inputState: .selecting).map(\.content).joined() == liveText else {
             return
@@ -1100,6 +1393,14 @@ public final class SegmentsManager {
     public func commitMarkedText(inputState: InputState) -> String {
         let markedText = self.getCurrentMarkedText(inputState: inputState)
         let text = markedText.reduce(into: "") {$0.append(contentsOf: $1.content)}
+        self.pendingClosingBracket = nil
+        // 選択中は、選んだ文節の後ろも表示どおりの変換で確定する
+        if inputState == .selecting, self.hasClauseNavigation || self.selectedCandidate != nil {
+            self.commitAllClauses(text: text)
+            self.finishCommit()
+            self.stopComposition()
+            return text
+        }
         let candidate = self.candidates?.first(where: {$0.text == text})
         if let candidate {
             self.withConverter { $0.setCompletedData(candidate) }
@@ -1122,8 +1423,28 @@ public final class SegmentsManager {
     }
 
     private func finishCommit() {
+        self.finishRetyping()
         self.lastCommit = self.pendingCommit
+        if let commit = self.pendingCommit, !commit.text.isEmpty {
+            self.recentCommits.append(commit)
+            if self.recentCommits.count > Self.maxRecentCommits {
+                self.recentCommits.removeFirst()
+            }
+        }
         self.pendingCommit = nil
+    }
+
+    /// 最近確定した文字列なら、そのとき打った読みを返す
+    public func committedReading(of text: String) -> String? {
+        self.recentCommits.last { $0.text == text }?.reading
+    }
+
+    public func setClientApplication(bundleIdentifier: String?) {
+        self.latinPreference = switch bundleIdentifier.flatMap({ Config.AppConversionPreference().value[$0] }) {
+        case .latin: .latin
+        case .japanese: .japanese
+        case nil: .standard
+        }
     }
 
     public func discardLastCommit() {
@@ -1169,7 +1490,7 @@ public final class SegmentsManager {
     }
 
     public func requestTypoCorrectionPredictionCandidates() -> [PredictionCandidate] {
-        guard Config.DebugTypoCorrection().value else {
+        guard self.context.typoCorrection ?? Config.DebugTypoCorrection().value else {
             return []
         }
         guard let backspaceAdjustedPredictionCandidate else {
@@ -1301,7 +1622,7 @@ public final class SegmentsManager {
                 composingText: targetComposingText,
                 options: options(
                     leftSideContext: leftSideContext,
-                    rightSideContext: nil,
+                    rightSideContext: self.getCleanRightSideContext(maxCount: ContextLength.conversion),
                     requestRichCandidates: false,
                     requireJapanesePrediction: .disabled,
                     requireEnglishPrediction: .disabled
@@ -1331,6 +1652,11 @@ public final class SegmentsManager {
 
     @MainActor
     private func convertedText(reading: String, leftSideContext: String?) -> String? {
+        self.convertedCandidate(reading: reading, leftSideContext: leftSideContext)?.text
+    }
+
+    @MainActor
+    private func convertedCandidate(reading: String, leftSideContext: String?) -> Candidate? {
         var composingText = ComposingText()
         composingText.insertAtCursorPosition(reading, inputStyle: .direct)
 
@@ -1339,15 +1665,154 @@ public final class SegmentsManager {
                 composingText,
                 options: options(
                     leftSideContext: leftSideContext,
-                    rightSideContext: nil,
+                    rightSideContext: self.getCleanRightSideContext(maxCount: ContextLength.conversion),
                     requestRichCandidates: false,
                     requireJapanesePrediction: .disabled,
                     requireEnglishPrediction: .disabled
                 )
             )
         }
-        return result.mainResults.first?.text
+        return result.mainResults.first
     }
+
+    @MainActor
+    public func correctTypoAfterPause() -> Bool {
+        let target = self.composingText.convertTarget
+        guard self.context.typoCorrection ?? Config.DebugTypoCorrection().value,
+              self.lastOperation == .insert, self.composingText.isAtEndIndex,
+              target.count >= Self.minTypoCorrectionReadingLength,
+              // 打ちかけの子音があるうちは調べない
+              target.last.map({ !($0.isASCII && $0.isLetter) }) ?? false,
+              let currentValue = self.rawCandidates?.mainResults.first?.value else {
+            return false
+        }
+        let live = self.getCurrentMarkedText(inputState: .composing).map(\.content).joined()
+        let context = self.getCleanLeftSideContext(maxCount: ContextLength.conversion)
+        var best: (reading: String, text: String, gain: Float)?
+        func consider(_ reading: String, minGain: Float) {
+            guard reading != target.toHiragana(),
+                  let candidate = self.convertedCandidate(reading: reading, leftSideContext: context), candidate.text != live else {
+                return
+            }
+            let gain = candidate.value / Float(reading.count) - currentValue / Float(target.count)
+            if gain >= minGain, best.map({ gain > $0.gain }) ?? true {
+                best = (reading, candidate.text, gain)
+            }
+        }
+        // 自分がよく打ち間違える並びは、間違いである見込みが高いので基準を緩める
+        for reading in self.learnedTypoCorrectionReadings() {
+            consider(reading, minGain: Self.minLearnedTypoCorrectionGain)
+        }
+        // 言語モデルは普通の文も書き換えることがあるので、変換の評価が明らかに上がるときだけ出す
+        if self.hasDebugTypoCorrectionWeights(),
+           let corrected = self.requestTypoCorrectionCandidates(composingText: self.composingText, inputStyle: self.lastInputStyle).first {
+            consider(corrected, minGain: Self.minTypoCorrectionGain)
+        }
+        guard let best else {
+            return false
+        }
+        self.backspaceAdjustedPredictionCandidate = Self.makeBackspaceTypoCorrectionPredictionCandidate(
+            currentConvertTarget: target,
+            targetReading: best.reading,
+            displayText: best.text
+        )
+        return self.backspaceAdjustedPredictionCandidate != nil
+    }
+
+    /// 学んだ打ち間違えの並びを直した読み
+    private func learnedTypoCorrectionReadings() -> [String] {
+        guard self.lastInputStyle != .direct, let typed = Self.typedLetters(self.composingText.input) else {
+            return []
+        }
+        let typedString = String(typed)
+        var readings: [String] = []
+        for pattern in self.typoPatterns.patterns(minCount: Self.minTypoPatternCount) {
+            var searchStart = typedString.startIndex
+            while let range = typedString.range(of: pattern.wrong, range: searchStart ..< typedString.endIndex) {
+                searchStart = typedString.index(after: range.lowerBound)
+                var corrected = ComposingText()
+                corrected.insertAtCursorPosition(typedString.replacingCharacters(in: range, with: pattern.right), inputStyle: self.lastInputStyle)
+                let reading = corrected.convertTarget
+                // 直してもかなにならない英字が残るなら、その直し方ではない
+                guard !reading.dropLast().contains(where: { $0.isASCII && $0.isLetter }) else {
+                    continue
+                }
+                readings.append(reading.toHiragana())
+                if readings.count >= Self.maxLearnedTypoCorrections {
+                    return readings
+                }
+            }
+        }
+        return readings
+    }
+
+    private static func typedLetters(_ input: some Collection<ComposingText.InputElement>) -> [Character]? {
+        var letters: [Character] = []
+        for element in input {
+            let character: Character? = switch element.piece {
+            case .character(let c): c
+            case .key(intention: _, input: let c, modifiers: _): c
+            case .compositionSeparator: nil
+            }
+            guard let character, character.isASCII, character.isLetter || character == "-" else {
+                return nil
+            }
+            letters.append(Character(character.lowercased()))
+        }
+        return letters
+    }
+
+    private func trackRetyping(inserted: [ComposingText.InputElement]) {
+        guard var retyping = self.typoRetyping else {
+            return
+        }
+        guard let letters = Self.typedLetters(inserted) else {
+            self.typoRetyping = nil
+            return
+        }
+        retyping.retyped += letters
+        self.typoRetyping = retyping
+        if retyping.retyped.count >= retyping.deleted.count + Self.maxTypoRetypeOverrun {
+            self.finishRetyping()
+        }
+    }
+
+    private func trackRetyping(deletedFrom previousInput: [ComposingText.InputElement]) {
+        if self.typoRetyping?.retyped.isEmpty == false {
+            self.finishRetyping()
+        }
+        let remaining = self.composingText.input
+        guard self.lastInputStyle != .direct, remaining.count < previousInput.count,
+              Self.typedLetters(previousInput.prefix(remaining.count)) == Self.typedLetters(remaining),
+              let removed = Self.typedLetters(previousInput[remaining.count...]) else {
+            self.typoRetyping = nil
+            return
+        }
+        self.typoRetyping = (
+            deleted: removed + (self.typoRetyping?.deleted ?? []),
+            retyped: [],
+            before: Self.typedLetters(remaining.suffix(1))?.last
+        )
+    }
+
+    private func finishRetyping() {
+        defer {
+            self.typoRetyping = nil
+        }
+        guard let retyping = self.typoRetyping, !retyping.retyped.isEmpty,
+              let edit = TypoPatternStore.edit(deleted: retyping.deleted, retyped: retyping.retyped, before: retyping.before) else {
+            return
+        }
+        self.typoPatterns.record(wrong: edit.wrong, right: edit.right)
+    }
+
+    private static let minTypoPatternCount = 2
+    private static let maxLearnedTypoCorrections = 6
+    private static let maxTypoRetypeOverrun = 3
+    private static let minLearnedTypoCorrectionGain: Float = 0.5
+
+    private static let minTypoCorrectionReadingLength = 4
+    private static let minTypoCorrectionGain: Float = 0.8
 
     @MainActor
     private func lmBasedBackspaceTypoCorrectionLock(previousComposingText: ComposingText) -> BackspaceTypoCorrectionLock? {
@@ -1400,29 +1865,30 @@ public final class SegmentsManager {
         return (appendText, deleteCount)
     }
 
-    // swiftlint:disable:next cyclomatic_complexity
-    /// 入力中の文字列の後ろに表示し、確定するときに一緒に確定する閉じ括弧。
-    /// 確定済みの文字列の中にカーソルを置けないアプリで、開き括弧の後に続けて打つときに使う
+    /// 空の括弧の組を確定したときに確定せずに残した閉じ括弧。手前にカーソルを置いた入力中の文字として表示し、括弧の中に打った文字と一緒に確定する。
+    /// 確定済みの文字列の中へカーソルを動かす方法はアプリによって効かないので、この形にしている
     public var pendingClosingBracket: String?
 
-    /// 入力中の文字列。閉じ括弧を待っていれば末尾に足し、カーソルをその手前に置く
     public func getCurrentMarkedText(inputState: InputState) -> MarkedText {
         let markedText = self.markedTextWithoutPendingBracket(inputState: inputState)
-        guard let closing = self.pendingClosingBracket, !markedText.text.isEmpty else {
+        guard let closing = self.pendingClosingBracket else {
             return markedText
         }
+        let length = markedText.text.reduce(0) { $0 + $1.content.utf16.count }
         switch inputState {
         case .composing, .previewing, .selecting:
-            let length = markedText.text.reduce(0) { $0 + $1.content.utf16.count }
             let selectionRange = markedText.selectionRange.location == NSNotFound
                 ? NSRange(location: length, length: 0)
                 : markedText.selectionRange
             return MarkedText(text: markedText.text + [.init(content: closing, focus: .none)], selectionRange: selectionRange)
-        case .none, .attachDiacritic, .replaceSuggestion, .unicodeInput:
+        case .none:
+            return MarkedText(text: [.init(content: closing, focus: .none)], selectionRange: NSRange(location: 0, length: 0))
+        case .attachDiacritic, .replaceSuggestion, .unicodeInput:
             return markedText
         }
     }
 
+    // swiftlint:disable:next cyclomatic_complexity
     private func markedTextWithoutPendingBracket(inputState: InputState) -> MarkedText {
         switch inputState {
         case .none, .attachDiacritic:
@@ -1450,20 +1916,20 @@ public final class SegmentsManager {
                 return MarkedText(text: [.init(content: self.composingText.convertTarget, focus: .none)], selectionRange: .notFound)
             }
         case .selecting:
+            let previous: [MarkedText.Element] = self.previousClauses.map { .init(content: $0.candidate.text, focus: .unfocused) }
             if let candidates, !candidates.isEmpty {
                 self.selectionIndex = min(self.selectionIndex ?? 0, candidates.count - 1)
-                var afterComposingText = self.composingText
-                afterComposingText.prefixComplete(composingCount: candidates[self.selectionIndex!].composingCount)
-                let remainder = self.convertedRemainder(reading: afterComposingText.convertTarget) ?? afterComposingText.convertTarget
+                let candidate = candidates[self.selectionIndex!]
+                let remainder = self.textAfterFocusedClause(remainder: self.composingTextForConversion.remainder(after: candidate))
                 return MarkedText(
-                    text: [
-                        .init(content: candidates[self.selectionIndex!].text, focus: .focused),
+                    text: previous + [
+                        .init(content: candidate.text, focus: .focused),
                         .init(content: remainder, focus: .unfocused)
                     ],
-                    selectionRange: NSRange(location: candidates[self.selectionIndex!].text.count, length: 0)
+                    selectionRange: NSRange(location: self.focusedClauseOffset + candidate.text.utf16.count, length: 0)
                 )
             } else {
-                return MarkedText(text: [.init(content: self.composingText.convertTarget, focus: .none)], selectionRange: .notFound)
+                return MarkedText(text: previous + [.init(content: self.composingText.convertTarget, focus: .none)], selectionRange: .notFound)
             }
         case .replaceSuggestion:
             // サジェスト候補の選択状態を独立して管理
@@ -1496,6 +1962,13 @@ public protocol SegmentManagerDelegate: AnyObject {
 }
 
 private extension ComposingText {
+    func remainder(after candidate: Candidate) -> ComposingText {
+        var rest = self
+        rest.prefixComplete(composingCount: candidate.composingCount)
+        _ = rest.moveCursorFromCursorPosition(count: rest.convertTarget.count - rest.convertTargetCursorPosition)
+        return rest
+    }
+
     func isWholeComposingText(composingCount: ComposingCount) -> Bool {
         var c = self
         c.prefixComplete(composingCount: composingCount)

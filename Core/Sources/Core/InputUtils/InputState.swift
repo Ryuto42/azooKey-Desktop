@@ -300,10 +300,14 @@ public enum InputState: Sendable, Hashable {
                     if event.modifierFlags.contains(.shift) {
                         return (.editSegment(1), .fallthrough)
                     } else {
-                        return (.submitSelectedCandidate, .basedOnSubmitCandidate(ifIsEmpty: .none, ifIsNotEmpty: .selecting))
+                        return (.moveClauseFocus(1), .fallthrough)
                     }
-                } else if direction == .left && event.modifierFlags.contains(.shift) {
-                    return (.editSegment(-1), .fallthrough)
+                } else if direction == .left {
+                    if event.modifierFlags.contains(.shift) {
+                        return (.editSegment(-1), .fallthrough)
+                    } else {
+                        return (.moveClauseFocus(-1), .fallthrough)
+                    }
                 } else if direction == .down {
                     return (.selectNextCandidate, .fallthrough)
                 } else if direction == .up {

@@ -5,6 +5,15 @@ public enum BracketPair {
         pairs[text]
     }
 
+    /// `text`が空の括弧の組（`（）`、`「」`）で終わっていれば、その閉じ括弧
+    public static func closingOfEmptyPair(atEndOf text: String) -> String? {
+        guard text.count >= 2 else {
+            return nil
+        }
+        let closing = String(text.suffix(1))
+        return pairs[String(text.dropLast().suffix(1))] == closing ? closing : nil
+    }
+
     /// `text`の中で最後に開いたまま閉じていない括弧の、閉じ括弧
     public static func unclosedClosing(in text: String) -> String? {
         var opened: [String] = []
@@ -18,6 +27,9 @@ public enum BracketPair {
         }
         return opened.last
     }
+
+    /// 空の括弧の組を、変換候補に出す順に並べたもの
+    public static let emptyPairs = ["（）", "()", "「」", "『』", "【】", "［］", "[]", "｛｝", "{}", "〔〕", "〈〉", "《》", "“”", "‘’"]
 
     private static let pairs: [String: String] = [
         "（": "）", "「": "」", "『": "』", "【": "】", "［": "］", "｛": "｝", "〔": "〕", "〈": "〉", "《": "》",

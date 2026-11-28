@@ -292,23 +292,38 @@ private func startSelection(_ manager: SegmentsManager) -> String {
     #expect(BracketPair.unclosedClosing(in: "（「あ」") == "）")
 }
 
-@MainActor
-@Test func pendingClosingBracketFollowsTheComposingTextAndIsCommittedWithIt() {
-    let manager = makeSegmentsManager()
-    manager.pendingClosingBracket = "）"
-    manager.insertAtCursorPosition("kaigi", inputStyle: .roman2kana)
-    let marked = manager.getCurrentMarkedText(inputState: .composing)
-    let text = marked.map(\.content).joined()
-    #expect(text.hasSuffix("）"))
-    #expect(marked.selectionRange.location == text.utf16.count - 1)
-    #expect(manager.commitMarkedText(inputState: .composing) == text)
-    #expect(manager.pendingClosingBracket == nil)
+@Test func emptyBracketPairAtTheEndIsFound() {
+    #expect(BracketPair.closingOfEmptyPair(atEndOf: "（）") == "）")
+    #expect(BracketPair.closingOfEmptyPair(atEndOf: "会議「」") == "」")
+    #expect(BracketPair.closingOfEmptyPair(atEndOf: "()") == ")")
+    #expect(BracketPair.closingOfEmptyPair(atEndOf: "（あ）") == nil)
+    #expect(BracketPair.closingOfEmptyPair(atEndOf: "（") == nil)
+    #expect(BracketPair.closingOfEmptyPair(atEndOf: "）（") == nil)
+}
 
-    // 括弧の中を消し切ったら、閉じ括弧は入れない
-    manager.pendingClosingBracket = "）"
-    manager.insertAtCursorPosition("a", inputStyle: .roman2kana)
-    manager.deleteBackwardFromCursorPosition()
-    #expect(manager.pendingClosingBracket == nil)
+@MainActor
+@Test func convertingAnEmptyBracketPairOffersOnlyMatchingPairs() {
+    let manager = makeSegmentsManager()
+    manager.insertAtCursorPosition(pieces: [.key(intention: "（", input: "(", modifiers: [.shift]), .key(intention: "）", input: ")", modifiers: [.shift])], inputStyle: .roman2kana)
+    manager.update(requestRichCandidates: true)
+    manager.requestSelectingRow(0)
+    var seen: [String] = []
+    for _ in 0 ..< 5 {
+        seen.append(manager.selectedCandidate?.text ?? "")
+        manager.requestSelectingNextCandidate()
+    }
+    #expect(seen.first == "（）")
+    #expect(seen.allSatisfy { BracketPair.closingOfEmptyPair(atEndOf: $0) != nil })
+    #expect(manager.commitMarkedText(inputState: .selecting).count == 2)
+}
+
+@MainActor
+@Test func openingBracketAloneIsCommittedWithoutItsClosing() {
+    let manager = makeSegmentsManager()
+    manager.insertAtCursorPosition(pieces: [.key(intention: "（", input: "(", modifiers: [.shift])], inputStyle: .roman2kana)
+    #expect(manager.commitMarkedText(inputState: .composing) == "（")
+    manager.insertAtCursorPosition(pieces: [.key(intention: "（", input: "(", modifiers: [.shift]), .key(intention: "）", input: ")", modifiers: [.shift])], inputStyle: .roman2kana)
+    #expect(manager.commitMarkedText(inputState: .composing) == "（）")
 }
 
 @MainActor

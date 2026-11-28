@@ -125,6 +125,37 @@ extension Config {
         public static let `default`: Value = .init(items: [])
         public static let key: String = "dev.ensan.inputmethod.azooKeyMac.preference.system_user_dictionary"
     }
+
+    /// アプリのbundle IDごとの、英字と日本語のどちらを優先して変換するかの設定
+    public struct AppConversionPreference: CustomCodableConfigItem {
+        public enum Preference: String, Codable, Sendable, Hashable {
+            case latin
+            case japanese
+        }
+
+        public typealias Value = [String: Preference]
+
+        public init() {}
+
+        public static let `default`: Value = [
+            "com.apple.Terminal": .latin,
+            "com.googlecode.iterm2": .latin,
+            "com.mitchellh.ghostty": .latin,
+            "com.github.wez.wezterm": .latin,
+            "net.kovidgoyal.kitty": .latin,
+            "org.alacritty": .latin,
+            "com.apple.dt.Xcode": .latin,
+            "com.microsoft.VSCode": .latin,
+            "com.todesktop.230313mzl4w4u92": .latin,
+            "dev.zed.Zed": .latin,
+            "com.apple.MobileSMS": .japanese,
+            "com.tinyspeck.slackmacgap": .japanese,
+            "jp.naver.line.mac": .japanese,
+            "com.hnc.Discord": .japanese,
+            "com.microsoft.teams2": .japanese
+        ]
+        public static let key: String = "dev.ensan.inputmethod.azooKeyMac.preference.app_conversion_preference"
+    }
 }
 
 extension Config {

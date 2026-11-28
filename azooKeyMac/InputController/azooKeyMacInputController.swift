@@ -8,6 +8,9 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
     var segmentsManager: SegmentsManager
     private(set) var inputState: InputState = .none
     private var inputLanguage: InputLanguage = .japanese
+    /// 再変換中の元の文字列。Escapeで元に戻すために持つ
+    private var reconversionOriginal: String?
+    private static let maxReconversionLength = 200
     var liveConversionEnabled: Bool {
         Config.LiveConversion().value
     }
@@ -160,6 +163,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
 
         if let client = sender as? IMKTextInput {
             client.overrideKeyboard(withKeyboardNamed: Config.KeyboardLayout().value.layoutIdentifier)
+            self.segmentsManager.setClientApplication(bundleIdentifier: client.bundleIdentifier())
         }
         // Chromium 系アプリで JS コンパイル中に activate された場合、
         // client.attributes(forCharacterIndex:) の同期呼び出しが deadlock を
@@ -195,6 +199,10 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             return
         }
         if self.segmentsManager.isEmpty {
+            if let closing = self.segmentsManager.pendingClosingBracket {
+                self.segmentsManager.pendingClosingBracket = nil
+                (sender as? IMKTextInput)?.insertText(closing, replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
             return
         }
         let text = self.segmentsManager.commitMarkedText(inputState: self.inputState)
@@ -302,20 +310,18 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             return true
         }
         self.segmentsManager.discardLastCommit()
+        self.resolvePendingClosingBracket(for: userAction, client: client)
 
-        // 開き括弧で終わる入力中の文字列に続きを打ったら、括弧を閉じて確定し、続きは括弧の中に入れる
-        let continuesTyping = switch userAction {
-        case .input, .number: true
-        default: false
+        if self.inputState == .none {
+            self.reconversionOriginal = nil
         }
-        if continuesTyping, self.inputState == .composing, self.inputLanguage == .japanese,
-           let last = self.segmentsManager.getCurrentMarkedText(inputState: self.inputState).map(\.content).joined().last,
-           BracketPair.closing(for: String(last)) != nil {
-            let text = self.segmentsManager.commitMarkedText(inputState: self.inputState)
-            self.insertClosingBracket(after: text, client: client, keepsTyping: true)
-            self.inputState = .none
-            self.refreshMarkedText()
-            self.refreshCandidateWindow()
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.control, .shift],
+           event.charactersIgnoringModifiers?.lowercased() == "r",
+           self.reconvertSelection(client: client) {
+            return true
+        }
+        if case .escape = userAction, self.cancelReconversion(client: client) {
+            return true
         }
 
         // 英数キー（keyCode 102）の処理
@@ -416,8 +422,10 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         case .showCandidateWindow:
             self.segmentsManager.requestSetCandidateWindowState(visible: true)
         case .hideCandidateWindow:
+            self.segmentsManager.cancelClauseNavigation()
             self.segmentsManager.requestSetCandidateWindowState(visible: false)
         case .enterFirstCandidatePreviewMode:
+            self.segmentsManager.cancelClauseNavigation()
             self.segmentsManager.insertCompositionSeparator(inputStyle: self.inputStyle, skipUpdate: false)
             self.segmentsManager.requestSetCandidateWindowState(visible: false)
         case .enterCandidateSelectionMode:
@@ -437,9 +445,11 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             client.insertText(string, replacementRange: NSRange(location: NSNotFound, length: 0))
         case .editSegment(let count):
             self.segmentsManager.editSegment(count: count)
+        case .moveClauseFocus(let count):
+            self.segmentsManager.moveClauseFocus(count)
         case .commitMarkedText:
             let text = self.segmentsManager.commitMarkedText(inputState: self.inputState)
-            self.insertClosingBracket(after: text, client: client, keepsTyping: false)
+            self.insertCommittedText(text, client: client)
         case .commitMarkedTextAndAppendToMarkedText(let string):
             let text = self.segmentsManager.commitMarkedText(inputState: self.inputState)
             client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -453,7 +463,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             let inputStyle: InputStyle = self.inputLanguage == .english ? .direct : self.inputStyle
             self.segmentsManager.insertAtCursorPosition(pieces: pieces, inputStyle: inputStyle)
         case .submitSelectedCandidate:
-            self.submitSelectedCandidate()
+            self.submitSelectedCandidate(commitsWholeText: true)
         case .removeLastMarkedText:
             self.segmentsManager.deleteBackwardFromCursorPosition(keepsLiveConversion: self.inputState == .composing)
             self.segmentsManager.requestResettingSelection()
@@ -610,6 +620,9 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             if self.segmentsManager.reconvertAfterPause() {
                 self.refreshMarkedText()
             }
+            if self.segmentsManager.correctTypoAfterPause() {
+                self.refreshPredictionWindow()
+            }
         }
     }
 
@@ -631,7 +644,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         switch self.segmentsManager.getCurrentCandidateWindow(inputState: self.inputState) {
         case .selecting(let candidates, let selectionIndex):
             var rect: NSRect = .zero
-            self.client().attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+            self.client().attributes(forCharacterIndex: self.segmentsManager.focusedClauseOffset, lineHeightRectangle: &rect)
             self.candidatesViewController.showCandidateIndex = true
             let candidatePresentations = self.segmentsManager.makeCandidatePresentations(candidates)
             self.candidatesViewController.updateCandidatePresentations(
@@ -838,41 +851,93 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
     func submitCandidate(_ candidate: Candidate) {
         if let client = self.client() {
             // インサートを行う前にコンテキストを取得する
-            let cleanLeftSideContext = self.segmentsManager.getCleanLeftSideContext()
-            let pendingClosingBracket = self.segmentsManager.pendingClosingBracket
-            if BracketPair.closing(for: self.segmentsManager.convertTarget) != nil {
-                // 開き括弧だけの入力を、Spaceで選んだ括弧（『【（など）で確定する
-                self.insertClosingBracket(after: candidate.text, client: client, keepsTyping: false)
+            var cleanLeftSideContext = self.segmentsManager.getCleanLeftSideContext()
+            if let previousClauses = self.segmentsManager.commitClausesBeforeFocus() {
+                client.insertText(previousClauses, replacementRange: NSRange(location: NSNotFound, length: 0))
+                cleanLeftSideContext = (cleanLeftSideContext ?? "") + previousClauses
+            }
+            self.segmentsManager.prefixCandidateCommited(candidate, leftSideContext: cleanLeftSideContext ?? "")
+            if self.segmentsManager.isEmpty {
+                self.insertCommittedText(candidate.text, client: client)
             } else {
                 client.insertText(candidate.text, replacementRange: NSRange(location: NSNotFound, length: 0))
-            }
-            // アプリケーションサポートのディレクトリを準備しておく
-            self.segmentsManager.prefixCandidateCommited(candidate, leftSideContext: cleanLeftSideContext ?? "")
-            if let pendingClosingBracket, self.segmentsManager.isEmpty {
-                // 待っていた閉じ括弧は、最後の文節と一緒に確定する
-                client.insertText(pendingClosingBracket, replacementRange: NSRange(location: NSNotFound, length: 0))
-                self.segmentsManager.pendingClosingBracket = nil
             }
         }
     }
 
-    /// `text`を確定する。開き括弧で終わっていれば閉じ括弧も入れる。
-    /// 確定する位置やカーソル位置の指定を反映しないアプリ（Electronなど）もあるため、文字列は常にカーソルの位置に確定する。
-    /// - parameter keepsTyping: 続けて打つ文字の確定。閉じ括弧は次の入力中の文字列の後ろに表示し、その入力と一緒に確定する
-    private func insertClosingBracket(after text: String, client: IMKTextInput, keepsTyping: Bool) {
-        guard let last = text.last, let closing = BracketPair.closing(for: String(last)) else {
-            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
-            return
+    /// `text`を確定する。空の括弧の組（`（）`、`「」`）で終われば、カーソルを括弧の中に移す
+    /// `text`を確定する。空の括弧の組（`（）`、`「」`）で終われば、閉じ括弧は確定せずに残し、カーソルを括弧の中に置く
+    private func insertCommittedText(_ text: String, client: IMKTextInput) {
+        var text = text
+        if self.segmentsManager.isEmpty, let closing = self.segmentsManager.pendingClosingBracket {
+            text += closing
+            self.segmentsManager.pendingClosingBracket = nil
         }
-        if keepsTyping {
-            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        if let closing = BracketPair.closingOfEmptyPair(atEndOf: text) {
+            client.insertText(String(text.dropLast(closing.count)), replacementRange: NSRange(location: NSNotFound, length: 0))
             self.segmentsManager.pendingClosingBracket = closing
         } else {
-            client.insertText(text + closing, replacementRange: NSRange(location: NSNotFound, length: 0))
+            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+    }
+
+    /// 括弧の中で文字を打つ以外の操作をしたら、残していた閉じ括弧を確定する。Backspaceなら閉じ括弧ごと取り消してアプリに開き括弧を消させる
+    private func resolvePendingClosingBracket(for userAction: UserAction, client: IMKTextInput) {
+        guard self.inputState == .none, let closing = self.segmentsManager.pendingClosingBracket else {
+            return
+        }
+        switch userAction {
+        case .input, .number:
+            return
+        case .backspace:
+            self.segmentsManager.pendingClosingBracket = nil
+            self.refreshMarkedText()
+        default:
+            self.segmentsManager.pendingClosingBracket = nil
+            client.insertText(closing, replacementRange: NSRange(location: NSNotFound, length: 0))
         }
     }
 
     /// 直前に確定した文字列がカーソルの直前にあれば、それを読みのmarked textに置き換えて入力中に戻す
+    @MainActor
+    private func reconvertSelection(client: IMKTextInput) -> Bool {
+        let range = client.selectedRange()
+        guard self.inputState == .none, self.inputLanguage == .japanese, self.segmentsManager.isEmpty,
+              range.location != NSNotFound, (1 ... Self.maxReconversionLength).contains(range.length) else {
+            return false
+        }
+        var actualRange = NSRange()
+        guard let text = client.string(from: range, actualRange: &actualRange), !text.isEmpty,
+              !text.contains(where: \.isNewline) else {
+            return false
+        }
+        let reading = self.segmentsManager.committedReading(of: text) ?? JapaneseReading.reading(of: text)
+        client.setMarkedText(
+            NSAttributedString(string: reading),
+            selectionRange: NSRange(location: reading.utf16.count, length: 0),
+            replacementRange: range
+        )
+        self.reconversionOriginal = text
+        self.segmentsManager.insertAtCursorPosition(reading, inputStyle: .direct)
+        self.inputState = .composing
+        return self.handleClientAction(.enterCandidateSelectionMode, clientActionCallback: .transition(.selecting), client: client)
+    }
+
+    @MainActor
+    private func cancelReconversion(client: IMKTextInput) -> Bool {
+        guard let original = self.reconversionOriginal else {
+            return false
+        }
+        self.reconversionOriginal = nil
+        self.segmentsManager.stopComposition()
+        client.insertText(original, replacementRange: NSRange(location: NSNotFound, length: 0))
+        self.inputState = .none
+        self.refreshMarkedText()
+        self.refreshCandidateWindow()
+        self.refreshPredictionWindow()
+        return true
+    }
+
     @MainActor
     private func undoLastCommit(client: IMKTextInput) -> Bool {
         guard let commit = self.segmentsManager.lastCommit, !commit.text.isEmpty, self.segmentsManager.isEmpty else {
@@ -902,7 +967,13 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
     }
 
     @MainActor
-    func submitSelectedCandidate() {
+    /// - parameter commitsWholeText: 選んだ文節の後ろも表示どおりに確定する（Enter）。`false`なら選んだ文節だけを確定して続きを選ばせる（クリック）
+    func submitSelectedCandidate(commitsWholeText: Bool = false) {
+        if self.segmentsManager.hasClauseNavigation || commitsWholeText, let client = self.client() {
+            let text = self.segmentsManager.commitMarkedText(inputState: .selecting)
+            self.insertCommittedText(text, client: client)
+            return
+        }
         if let candidate = self.segmentsManager.selectedCandidate {
             self.submitCandidate(candidate)
             self.segmentsManager.requestResettingSelection()
