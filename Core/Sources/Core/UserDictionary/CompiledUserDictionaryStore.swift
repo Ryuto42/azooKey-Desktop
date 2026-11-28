@@ -11,8 +11,10 @@ public enum CompiledUserDictionaryStore {
     }
 
     public static func exportCurrentDictionaries(memoryDirectoryURL: URL) throws {
+        let entries = Self.currentEntries()
         try Self.rebuild(
-            entries: Self.currentEntries(),
+            entries: entries.filter { !Self.isShortcut($0) },
+            shortcutEntries: entries.filter(Self.isShortcut),
             directoryURL: Self.directoryURL(memoryDirectoryURL: memoryDirectoryURL)
         )
     }
@@ -33,13 +35,21 @@ public enum CompiledUserDictionaryStore {
         return userEntries + systemEntries
     }
 
+    /// 短い読みが文の途中に割り込まないよう、入力全体の一致だけで出す
+    static func isShortcut(_ entry: DicdataElement) -> Bool {
+        entry.ruby.count <= 2 && entry.ruby.count < entry.word.count
+    }
+
     static func hasCompiledDictionary(at directoryURL: URL) -> Bool {
-        ["user.louds", "user.loudschars2", "user0.loudstxt3"].allSatisfy {
+        ["user.louds", "user.loudschars2", "user0.loudstxt3", Self.formatMarkerFileName].allSatisfy {
             FileManager.default.fileExists(atPath: directoryURL.appendingPathComponent($0, isDirectory: false).path)
         }
     }
 
-    static func rebuild(entries: [DicdataElement], directoryURL: URL, charIDFileURL: URL? = nil) throws {
+    /// 以前の形式の辞書を起動時に作り直すための印
+    private static let formatMarkerFileName = "format_v2"
+
+    static func rebuild(entries: [DicdataElement], shortcutEntries: [DicdataElement] = [], directoryURL: URL, charIDFileURL: URL? = nil) throws {
         let fileManager = FileManager.default
         let parentURL = directoryURL.deletingLastPathComponent()
         try fileManager.createDirectory(at: parentURL, withIntermediateDirectories: true)
@@ -51,22 +61,25 @@ public enum CompiledUserDictionaryStore {
         try fileManager.createDirectory(at: temporaryURL, withIntermediateDirectories: true)
 
         do {
-            if !entries.isEmpty {
+            try Data().write(to: temporaryURL.appendingPathComponent(Self.formatMarkerFileName, isDirectory: false))
+            if !entries.isEmpty || !shortcutEntries.isEmpty {
                 guard let charIDFileURL = charIDFileURL ?? Self.defaultCharIDFileURL() else {
                     throw BuildError.missingCharIDFile
                 }
                 let supportedCharacters = Set(try String(contentsOf: charIDFileURL, encoding: .utf8))
-                let indexableEntries = entries.filter {
-                    !$0.ruby.isEmpty && $0.ruby.allSatisfy(supportedCharacters.contains)
-                }
-                if !indexableEntries.isEmpty {
-                    try DictionaryBuilder.exportDictionary(
-                        entries: indexableEntries,
-                        to: temporaryURL,
-                        baseName: "user",
-                        shardByFirstCharacter: false,
-                        charIDFileURL: charIDFileURL
-                    )
+                for (baseName, group) in [("user", entries), ("user_shortcuts", shortcutEntries)] {
+                    let indexableEntries = group.filter {
+                        !$0.ruby.isEmpty && $0.ruby.allSatisfy(supportedCharacters.contains)
+                    }
+                    if !indexableEntries.isEmpty {
+                        try DictionaryBuilder.exportDictionary(
+                            entries: indexableEntries,
+                            to: temporaryURL,
+                            baseName: baseName,
+                            shardByFirstCharacter: false,
+                            charIDFileURL: charIDFileURL
+                        )
+                    }
                 }
             }
 
