@@ -25,18 +25,26 @@ fi
 previous="$("$TOOL" current)"
 
 mkdir -p "$DEST"
-rm -rf "$DEST/azooKeyMac.app"
-cp -R "$BUILD_DIR/dd/Build/Products/Release/azooKeyMac.app" "$DEST/"
+first_install=true
+[ -d "$DEST/azooKeyMac.app" ] && first_install=false
+# アプリを一度消すと macOS が入力ソースの一覧から外すので、フォルダを残したまま中身だけ更新する
+rsync -a --delete "$BUILD_DIR/dd/Build/Products/Release/azooKeyMac.app/" "$DEST/azooKeyMac.app/"
 
 pkill -x azooKeyMac || true
 sleep 0.5
 open -g "$DEST/azooKeyMac.app"
 sleep 2
-"$TOOL" install "$DEST/azooKeyMac.app"
+if [ "$first_install" = true ]; then
+    "$TOOL" install "$DEST/azooKeyMac.app"
+fi
 
 case "$previous" in
     dev.ensan.inputmethod.azooKeyMac*)
         "$TOOL" select "$previous" || echo "入力ソース（$previous）を選び直せませんでした。メニューバーから選んでください" >&2
         ;;
 esac
-echo "インストールしました: $DEST/azooKeyMac.app（入力ソース: $("$TOOL" current)）"
+echo "インストールしました: $DEST/azooKeyMac.app"
+# defaults read は古い値を返すことがあるので、設定ファイルを直接読む
+if ! plutil -p "$HOME/Library/Preferences/com.apple.HIToolbox.plist" | grep -q "dev.ensan.inputmethod.azooKeyMac"; then
+    echo "azooKey が入力ソースの一覧にありません。システム設定 > キーボード > 入力ソース > 編集 で追加してください" >&2
+fi
